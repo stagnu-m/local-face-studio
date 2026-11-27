@@ -1,0 +1,69 @@
+name: iOS Build & QA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: Build iOS (Xcode 27)
+    runs-on: xcode-27
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run privacy audit (source)
+        run: npm run audit:privacy
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript check
+        run: npm run typecheck
+
+      - name: Run unit and UI tests
+        run: npm test
+
+      - name: Build web bundle and sync iOS assets
+        run: npm run build:ios
+
+      - name: Run privacy audit (with dist and synced www)
+        run: npm run audit:privacy
+
+      - name: Archive iOS app (unsigned)
+        run: |
+          xcodebuild \
+            -project ios/LocalFaceStudio.xcodeproj \
+            -scheme LocalFaceStudio \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "${{ runner.temp }}/LocalFaceStudio.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -R "${{ runner.temp }}/LocalFaceStudio.xcarchive/Products/Applications/LocalFaceStudio.app" build/Payload/
+          (cd build && zip -r -y LocalFaceStudio-unsigned.ipa Payload)
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalFaceStudio-unsigned-ipa
+          path: build/LocalFaceStudio-unsigned.ipa
+          if-no-files-found: error

@@ -1,0 +1,14 @@
+reference/
+node_modules/
+dist/
+build/
+.DS_Store
+ios/build/
+ios/LocalFaceStudio.xcodeproj/xcuserdata/
+ios/LocalFaceStudio.xcodeproj/project.xcworkspace/xcuserdata/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.ipa
+*.xcarchive

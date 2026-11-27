@@ -1,4 +1,8 @@
-import type { CustomPreset, SavedProject } from '../types/studio';
+import {
+  normalizePhotoEditState,
+  type CustomPreset,
+  type SavedProject,
+} from '../types/studio';
 
 const DB_NAME = 'local-face-studio-db';
 const DB_VERSION = 1;
@@ -141,16 +145,28 @@ export function generateProjectId(prefix = 'proj'): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function normalizeSavedProject(project: SavedProject): SavedProject {
+  if (project.kind === 'photo') {
+    return {
+      ...project,
+      editState: normalizePhotoEditState(project.editState),
+    };
+  }
+  return project;
+}
+
 export async function listProjects(): Promise<SavedProject[]> {
   try {
     const items = await idbGetAll<SavedProject>(STORE_PROJECTS);
-    return items.sort((a, b) => b.updatedAt - a.updatedAt);
+    return items.map(normalizeSavedProject).sort((a, b) => b.updatedAt - a.updatedAt);
   } catch {
     const lsItems = readLocalStorageList<SavedProject>(LS_PROJECTS_KEY);
     if (lsItems !== null) {
-      return lsItems.sort((a, b) => b.updatedAt - a.updatedAt);
+      return lsItems.map(normalizeSavedProject).sort((a, b) => b.updatedAt - a.updatedAt);
     }
-    return Array.from(memoryProjects.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    return Array.from(memoryProjects.values())
+      .map(normalizeSavedProject)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 }
 
@@ -161,10 +177,11 @@ export async function getProject(id: string): Promise<SavedProject | null> {
 
 export async function saveProject(project: SavedProject): Promise<SavedProject> {
   const now = Date.now();
+  const normalized = normalizeSavedProject(project);
   const record: SavedProject = {
-    ...project,
-    id: project.id || generateProjectId(project.kind),
-    createdAt: project.createdAt || now,
+    ...normalized,
+    id: normalized.id || generateProjectId(normalized.kind),
+    createdAt: normalized.createdAt || now,
     updatedAt: now,
   };
 

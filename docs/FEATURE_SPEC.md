@@ -212,4 +212,73 @@ Unified cross-platform API wrapping iOS `window.webkit.messageHandlers.localFace
 - `pickPhoto(): Promise<string | null>` — returns local data URL / base64 image.
 - `capturePhoto(): Promise<string | null>` — captures camera photo as local data URL.
 - `saveImage(dataUrl: string, filename?: string): Promise<boolean>` — saves exported PNG/JPEG to device Photos or triggers local download.
-- `detectFaceLandmarks(dataUrl: string): Promise<FaceLandmarks | null>` — invokes on-device Apple `Vision` (`VNDetectFaceLandmarksRequest`) on iOS when available, returning normalized `{ bounds, leftEye, rightEye, nose, mouth, jawContour }`, or `null` so the pure JS detector handles fallback seamlessly.
+- `detectFaceLandmarks(dataUrl: string): Promise<FaceLandmarks | null>` — invokes on-device Apple `Vision` (`VNDetectFaceLandmarksRequest` + `VNGeneratePersonSegmentationRequest`) on iOS when available, returning normalized `{ bounds, leftEye, rightEye, nose, mouth, jawContour, personMaskDataUrl }`, or `null` so the pure JS detector handles fallback seamlessly.
+
+---
+
+## 7. Round 2 Upgrade Architecture & Feature Specification
+
+All Round 2 features preserve 100% offline execution (zero `http://`/`https://` runtime URLs, zero network APIs, inline SVGs without `xmlns`), non-destructive edit state, WKWebView memory hygiene (`INTERACTIVE_PREVIEW_MAX_DIMENSION = 1080`, `MAX_BITMAP_SNAPSHOTS = 12` in `src/engine/history.ts`, `releaseCanvas()` cleanup), and backward-compatible Round 1 project migration via `normalizePhotoEditState(raw)` in `src/storage/projectStore.ts`.
+
+### 7.1 Deterministic Edit Pipeline & 60 FPS GPU Preview (`src/engine/pipeline.ts`, `previewScheduler.ts`, `webglRenderer.ts`)
+- **Full Deterministic Pipeline Order**:
+  `Crop/Rotate -> Object Removal Layer -> Spot/Line Heal -> Liquify Warp Mesh -> Retouch Suite + Portrait Effects -> Hair Style Studio -> Adjustments -> Filter Preset`
+- **Downscaled Interactive Preview vs. Full-Resolution Export**:
+  - Interactive editing uses a downscaled working buffer (`INTERACTIVE_PREVIEW_MAX_DIMENSION = 1080`) with `createInteractivePipelineCache()` caching upstream stage outputs so tonal, filter, and shader uniform changes avoid redundant CPU pixel passes.
+  - Full-resolution export (`renderEditPipelineToCanvas` without `maxDimension`) runs the full deterministic pipeline at native source resolution.
+- **8-Bit RGBA WebGL2 GPU Preview (`src/engine/webglRenderer.ts`) & rAF Scheduler (`src/engine/previewScheduler.ts`)**:
+  - `createPreviewScheduler()` coalesces rapid pointer/slider updates via `requestAnimationFrame` (max 1 render per animation frame).
+  - `WebGLPreviewRenderer` uses strictly 8-bit RGBA textures (`gl.RGBA` + `gl.UNSIGNED_BYTE`; zero float textures, `texture3D`, or `isampler2D` for iOS WKWebView compatibility) to upload the working image, optional 8-bit RGBA UV warp displacement map (`encodeWarpMeshToRgba8`), and optional 8-bit hair mask (`encodeHairMaskToRgba8`), executing UV liquify warp, luminance-preserving hair tint/shine, retouch uniforms, tonal adjustments, and all 17 filter presets in a single GPU pass—with automatic Canvas2D fallback when WebGL2 is unavailable plus `dispose()` and `releaseCanvas(canvas)`.
+- **Decoupled Continuous Sliders (`src/components/SmoothSlider.tsx`)**:
+  - `onLiveChange` updates GPU uniforms and DOM value pills directly via refs on `pointermove` without full React tree re-renders, committing via `onCommit` (or `onChange`) on `pointerup`.
+  - Continuous floating-point precision (`step = 0.5` default), 44px `touch-action: none` hit area, pointer capture, and double-tap reset to default.
+
+### 7.2 Zoom & Pan Viewport (`src/engine/viewport.ts`, `src/components/EditorViewport.tsx`, `ios/LocalFaceStudio/ViewController.swift`)
+- **Native Pinch Isolation**: `ViewController.swift` disables `webView.scrollView.pinchGestureRecognizer` and locks `minimumZoomScale = 1.0` / `maximumZoomScale = 1.0` so custom Pointer Event gestures handle zooming smoothly.
+- **Viewport Math & Controls**:
+  - `clampViewportTransform` bounds zoom `scale` to `[1.0, 8.0]` and constrains `(offsetX, offsetY)` within the fitted image frame.
+  - Pinch-to-zoom (`computePinchTransform`) and two-finger pan via Pointer Events, double-tap toggle between `1.0x` Fit and `2.5x` anchored on the tap (`computeDoubleTapZoom`), plus `+` (`zoom-in-btn`), `-` (`zoom-out-btn`), `Fit` (`zoom-fit-btn`), and live zoom pill (`zoom-level-pill`).
+  - `screenToImage` / `imageToScreen` map screen pointer events accurately to normalized `[0..1]` image coordinates for single-finger tool strokes, while `imageBrushRadiusToScreen` keeps the `brush-cursor-ring` scaled to zoom.
+
+### 7.3 Dedicated Retouch Suite (`src/engine/portrait.ts`, `src/components/RetouchPanel.tsx`)
+- **Tab / Panel**: `tab-retouch` / `data-testid="panel-retouch"`.
+- **Sub-Tools (`RETOUCH_TOOLS` / `RetouchToolKey`)**:
+  1. **Skin Smooth (`skinSmooth`)**: Frequency-separation / bilateral smoothing preserving skin grain within the facial skin mask.
+  2. **Wrinkle & Under-Eye (`wrinkleSoften`, `underEyeLift`)**: Targeted line softening and shadow lift under eyes and nasolabial zones (landmark-guided plus manual `refineStrokes` `'wrinkles'`).
+  3. **Teeth & Eyes (`teethWhiten`, `eyeBrighten`)**: Local brightening, clarity, and yellow-cast reduction guided by `FaceLandmarks` plus manual `refineStrokes` (`'teeth'`, `'eyes'`).
+  4. **Matte & Contour (`matteDeShine`, `softContour`)**: Harsh specular glare roll-off plus subtle portrait shading/contouring.
+- **Manual Refine Brush**: Toggleable target selector (`retouch-refine-none`, `retouch-refine-teeth`, `retouch-refine-eyes`, `retouch-refine-wrinkles`) with adjustable brush size (`retouch-refine-brush-slider`) and clear (`retouch-refine-clear`).
+
+### 7.4 Manual Blemish & Wrinkle Spot/Line Heal (`src/engine/spotHeal.ts`, `src/components/HealPanel.tsx`)
+- **Tab / Panel**: `tab-heal` / `data-testid="panel-heal"`.
+- **Modes**: Single-tap **Spot** (`heal-mode-spot`, `mode: 'spot'`) and continuous **Line/Stroke** (`heal-mode-stroke`, `mode: 'stroke'`) with Brush Size (`heal-brush-slider`, `brushSize`), Feather/Softness (`heal-feather-slider`, `feather`), Undo (`heal-undo-btn`), and Clear (`heal-clear-btn`).
+- **Texture-Preserving ROI Patch Healing**: Samples nearby skin patches in an annular neighborhood around the spot/stroke and blends with feathered boundary alignment so blemishes and wrinkles heal without blurry smears.
+- **Magnifier Loupe (`MagnifierLoupe`)**: Renders an offset circular magnified preview (`heal-magnifier-loupe`, `heal-loupe-canvas`) with a scaled brush ring (`heal-loupe-brush-ring`) above the active pointer during strokes.
+
+### 7.5 Liquify / Reshape Displacement Mesh & Freeze (`src/engine/liquify.ts`, `src/components/ReshapePanel.tsx`)
+- **Tab / Panel**: `tab-reshape` / `data-testid="panel-reshape"`.
+- **Continuous 48 × 48 UV Mesh (`WarpMeshState`)**: Stores normalized `(dx, dy)` displacements and per-vertex protection weights `freeze` in `[0..1]`, plus `encodeWarpMeshToRgba8` (8-bit RGBA texture encoding for `webglRenderer.ts`) and `applyWarpMeshToImageData` (2D bilinear mesh interpolation for full-res export).
+- **Modes (`ReshapeMode`)**: `push` (`reshape-mode-push`), `slim` (`reshape-mode-slim`), `expand` (`reshape-mode-expand`), `restore` (`reshape-mode-restore`), and `freeze` (`reshape-mode-freeze`), with gentle `20%` default strength (`reshape-strength-slider`) and Brush Size (`reshape-size-slider`).
+- **Freeze Protection**: Applied warp deltas scale strictly by `(1 - freeze[idx])` so frozen walls, floors, and doorframes remain rigid (`reshape-freeze-overlay`).
+
+### 7.6 100% Offline Hair Studio (`src/engine/hair.ts`, `src/components/HairPanel.tsx`)
+- **Tab / Panel**: `tab-hair` / `data-testid="panel-hair"`.
+- **Offline Hair Masking (`computeHairMask`, `decodePersonMaskToFloat32`)**: Combines native Apple Vision person segmentation mask when available (or foreground/head heuristic fallback), `FaceLandmarks`, crown/hair-color clustering, and manual `Add` / `Erase` refine strokes (`maskStrokes`).
+- **Sub-Tabs**:
+  - **Color (`hair-subtab-color`)**: 8 luminance-preserving presets (`HAIR_COLOR_PRESETS`: `natural`, `blonde`, `brunette`, `espresso`, `jet-black`, `auburn`, `silver`, `rose-pastel`) + `intensity` (`hair-intensity-slider`) and `shine` (`hair-shine-slider`), plus `encodeHairMaskToRgba8` for 8-bit WebGL2 GPU tinting.
+  - **Volume & Smooth (`hair-subtab-volume`)**: Crown/side volume boost (`hair-volume-slider`, reusing localized liquify warp within the hair mask) and `flyawaySmooth` (`hair-flyaway-slider`).
+  - **Refine Mask (`hair-subtab-refine`)**: Manual `Add` (`hair-refine-mode-add`) and `Erase` (`hair-refine-mode-erase`) mask brush + size slider (`hair-refine-size-slider`) and clear (`hair-refine-clear-btn`).
+
+### 7.7 People & Object Remover (`src/engine/inpaint.ts`, `inpaint.worker.ts`, `inpaintRunner.ts`, `src/components/ObjectRemoverPanel.tsx`)
+- **Tab / Panel**: `tab-remover` / `data-testid="panel-remover"`.
+- **Mask Tools**: `Brush` (`remover-tool-brush`), closed polygon `Lasso / Fill` (`remover-tool-lasso`), and `Mask Eraser` (`remover-tool-eraser`), rendered live as a semi-transparent ruby highlight overlay (`remover-mask-overlay`).
+- **Multi-Scale PatchMatch Inpainting (`inpaintImageData`)**:
+  - Coarse-to-fine image pyramid (averaging strictly unmasked pixels during downsampling) reconstructs large removed objects/people coherently at coarse scale and refines upward.
+  - Exemplar PatchMatch propagation and randomized search sample strictly from valid unmasked patches (`mask === 0`) in boundary-ring confidence order with weighted patch voting.
+  - Distance-field feathering and diffused boundary color-offset continuity blend edges smoothly across textured and gradient backgrounds.
+- **Inline Web Worker & Iterative Passes (`runInpaintPass`)**:
+  - Bundles `src/engine/inpaint.worker.ts` via Vite inline worker (`import InpaintWorker from './inpaint.worker?worker&inline'`) so it runs off the main thread inside `WKWebView` `app://localhost/` with zero network requests (with async CPU fallback when `Worker` is undefined).
+  - Live progress bar (`remover-progress-bar`, `remover-progress`), instant `Cancel` (`remover-cancel-btn`), iterative multi-pass counter (`remover-pass-count`), `Clear Mask` (`remover-clear-mask-btn`), and `Reset Removed Layer` (`remover-reset-btn`).
+
+### 7.8 Round 1 -> Round 2 Storage Migration (`src/storage/projectStore.ts`)
+- Both IndexedDB (`local-face-studio-db`) and `localStorage` (`lfs_projects_v1`) normalize loaded/saved `PhotoProject.editState` records through `normalizePhotoEditState()` so legacy Round 1 saved projects open seamlessly with all Round 2 fields populated and Round 2 edits survive app restarts.

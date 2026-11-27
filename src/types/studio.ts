@@ -1,6 +1,21 @@
 export type StudioScreen = 'home' | 'photo-editor' | 'collage-editor';
 
-export type EditorTab = 'filters' | 'portrait' | 'adjust' | 'crop';
+export type EditorTab =
+  | 'filters'
+  | 'retouch'
+  | 'heal'
+  | 'reshape'
+  | 'hair'
+  | 'remover'
+  | 'portrait'
+  | 'adjust'
+  | 'crop';
+
+export interface ViewportTransform {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
 
 export type FilterCategory = 'natural' | 'portrait' | 'film' | 'mono';
 
@@ -100,6 +115,83 @@ export interface FaceLandmarks {
   personMaskDataUrl?: string;
 }
 
+export interface RetouchRefineStroke {
+  id: string;
+  target: 'teeth' | 'eyes' | 'wrinkles';
+  points: Point2D[];
+  brushSize: number;
+}
+
+export interface RetouchState {
+  skinSmooth: number;
+  wrinkleSoften: number;
+  underEyeLift: number;
+  teethWhiten: number;
+  eyeBrighten: number;
+  matteDeShine: number;
+  softContour: number;
+  refineStrokes: RetouchRefineStroke[];
+}
+
+export type RetouchToolKey = Exclude<keyof RetouchState, 'refineStrokes'>;
+
+export interface HealStroke {
+  id: string;
+  mode: 'spot' | 'stroke';
+  points: Point2D[];
+  brushSize: number;
+  feather: number;
+}
+
+export type ReshapeMode = 'push' | 'slim' | 'expand' | 'restore' | 'freeze';
+
+export interface WarpMeshState {
+  cols: number;
+  rows: number;
+  dx: number[];
+  dy: number[];
+  freeze: number[];
+}
+
+export type HairColorPresetId =
+  | 'natural'
+  | 'blonde'
+  | 'brunette'
+  | 'espresso'
+  | 'jet-black'
+  | 'auburn'
+  | 'silver'
+  | 'rose-pastel';
+
+export interface HairMaskStroke {
+  id: string;
+  mode: 'add' | 'erase';
+  points: Point2D[];
+  brushSize: number;
+}
+
+export interface HairStudioState {
+  colorId: HairColorPresetId;
+  intensity: number;
+  shine: number;
+  volume: number;
+  flyawaySmooth: number;
+  maskStrokes: HairMaskStroke[];
+}
+
+export interface ObjectMaskStroke {
+  id: string;
+  tool: 'brush' | 'lasso' | 'eraser';
+  points: Point2D[];
+  brushSize: number;
+}
+
+export interface ObjectRemovalState {
+  strokes: ObjectMaskStroke[];
+  inpaintedLayerDataUrl: string | null;
+  passCount: number;
+}
+
 export interface PhotoEditState {
   filterId: FilterPresetId;
   filterIntensity: number;
@@ -107,6 +199,11 @@ export interface PhotoEditState {
   adjustments: AdjustmentsState;
   crop: CropState;
   landmarks: FaceLandmarks | null;
+  retouch: RetouchState;
+  healStrokes: HealStroke[];
+  liquify: WarpMeshState;
+  hair: HairStudioState;
+  objectRemoval: ObjectRemovalState;
 }
 
 export type CollageAspectRatio = '1:1' | '4:5' | '9:16';
@@ -240,6 +337,59 @@ export function createDefaultCrop(): CropState {
   };
 }
 
+export function createDefaultViewportTransform(): ViewportTransform {
+  return {
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0,
+  };
+}
+
+export function createDefaultRetouchState(): RetouchState {
+  return {
+    skinSmooth: 0,
+    wrinkleSoften: 0,
+    underEyeLift: 0,
+    teethWhiten: 0,
+    eyeBrighten: 0,
+    matteDeShine: 0,
+    softContour: 0,
+    refineStrokes: [],
+  };
+}
+
+export function createDefaultWarpMeshState(cols = 48, rows = 48): WarpMeshState {
+  const safeCols = Math.max(2, Math.round(cols));
+  const safeRows = Math.max(2, Math.round(rows));
+  const len = safeCols * safeRows;
+  return {
+    cols: safeCols,
+    rows: safeRows,
+    dx: new Array<number>(len).fill(0),
+    dy: new Array<number>(len).fill(0),
+    freeze: new Array<number>(len).fill(0),
+  };
+}
+
+export function createDefaultHairStudioState(): HairStudioState {
+  return {
+    colorId: 'natural',
+    intensity: 65,
+    shine: 0,
+    volume: 0,
+    flyawaySmooth: 0,
+    maskStrokes: [],
+  };
+}
+
+export function createDefaultObjectRemovalState(): ObjectRemovalState {
+  return {
+    strokes: [],
+    inpaintedLayerDataUrl: null,
+    passCount: 0,
+  };
+}
+
 export function createDefaultPhotoEditState(landmarks: FaceLandmarks | null = null): PhotoEditState {
   return {
     filterId: 'original',
@@ -248,6 +398,103 @@ export function createDefaultPhotoEditState(landmarks: FaceLandmarks | null = nu
     adjustments: createDefaultAdjustments(),
     crop: createDefaultCrop(),
     landmarks,
+    retouch: createDefaultRetouchState(),
+    healStrokes: [],
+    liquify: createDefaultWarpMeshState(48, 48),
+    hair: createDefaultHairStudioState(),
+    objectRemoval: createDefaultObjectRemovalState(),
+  };
+}
+
+function cloneWarpArray(arr: unknown, expectedLen: number): number[] {
+  if (!Array.isArray(arr) || arr.length !== expectedLen) {
+    return new Array<number>(expectedLen).fill(0);
+  }
+  return arr.map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0));
+}
+
+/**
+ * Normalizes a partial or Round 1 saved PhotoEditState so older projects open
+ * seamlessly with all Round 2 fields populated.
+ */
+export function normalizePhotoEditState(
+  raw: Partial<PhotoEditState> | null | undefined
+): PhotoEditState {
+  const base = createDefaultPhotoEditState(raw?.landmarks ?? null);
+  if (!raw || typeof raw !== 'object') {
+    return base;
+  }
+
+  const rawLiquify = raw.liquify;
+  const cols =
+    rawLiquify && typeof rawLiquify.cols === 'number' && rawLiquify.cols >= 2
+      ? Math.round(rawLiquify.cols)
+      : 48;
+  const rows =
+    rawLiquify && typeof rawLiquify.rows === 'number' && rawLiquify.rows >= 2
+      ? Math.round(rawLiquify.rows)
+      : 48;
+  const meshLen = cols * rows;
+
+  return {
+    filterId: raw.filterId ?? base.filterId,
+    filterIntensity:
+      typeof raw.filterIntensity === 'number' && Number.isFinite(raw.filterIntensity)
+        ? raw.filterIntensity
+        : base.filterIntensity,
+    portrait: {
+      ...base.portrait,
+      ...(raw.portrait ?? {}),
+    },
+    adjustments: {
+      ...base.adjustments,
+      ...(raw.adjustments ?? {}),
+    },
+    crop: {
+      ...base.crop,
+      ...(raw.crop ?? {}),
+      rect: {
+        ...base.crop.rect,
+        ...(raw.crop?.rect ?? {}),
+      },
+    },
+    landmarks: raw.landmarks ?? null,
+    retouch: {
+      ...base.retouch,
+      ...(raw.retouch ?? {}),
+      refineStrokes: Array.isArray(raw.retouch?.refineStrokes)
+        ? raw.retouch.refineStrokes
+        : [],
+    },
+    healStrokes: Array.isArray(raw.healStrokes) ? raw.healStrokes : [],
+    liquify: rawLiquify
+      ? {
+          cols,
+          rows,
+          dx: cloneWarpArray(rawLiquify.dx, meshLen),
+          dy: cloneWarpArray(rawLiquify.dy, meshLen),
+          freeze: cloneWarpArray(rawLiquify.freeze, meshLen),
+        }
+      : base.liquify,
+    hair: {
+      ...base.hair,
+      ...(raw.hair ?? {}),
+      maskStrokes: Array.isArray(raw.hair?.maskStrokes) ? raw.hair.maskStrokes : [],
+    },
+    objectRemoval: {
+      ...base.objectRemoval,
+      ...(raw.objectRemoval ?? {}),
+      strokes: Array.isArray(raw.objectRemoval?.strokes) ? raw.objectRemoval.strokes : [],
+      inpaintedLayerDataUrl:
+        typeof raw.objectRemoval?.inpaintedLayerDataUrl === 'string'
+          ? raw.objectRemoval.inpaintedLayerDataUrl
+          : null,
+      passCount:
+        typeof raw.objectRemoval?.passCount === 'number' &&
+        Number.isFinite(raw.objectRemoval.passCount)
+          ? raw.objectRemoval.passCount
+          : 0,
+    },
   };
 }
 

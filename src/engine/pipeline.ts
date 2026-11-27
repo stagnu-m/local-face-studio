@@ -12,7 +12,18 @@ import {
 } from './adjustments';
 import { detectFaceLandmarksFromImageData } from './faceDetect';
 import { applyFilterToImageData } from './filters';
-import { applyPortraitEffectsToImageData, hasActivePortraitEffects } from './portrait';
+import { applyHairStudioToImageData, hasActiveHairStudio } from './hair';
+import { applyWarpMeshToImageData, hasActiveWarp } from './liquify';
+import {
+  applyPortraitEffectsToImageData,
+  applyRetouchToImageData,
+  hasActivePortraitEffects,
+  hasActiveRetouch,
+} from './portrait';
+import { applyHealStrokesToImageData, hasActiveHealStrokes } from './spotHeal';
+import { releaseCanvas } from './webglRenderer';
+
+export const INTERACTIVE_PREVIEW_MAX_DIMENSION = 1080;
 
 export function getAspectRatioNumeric(
   aspect: CropAspectPreset,
@@ -209,29 +220,278 @@ export function applyCropToImageData(source: ImageData, crop: CropState): ImageD
   return createCompatibleImageData(cropped, cropW, cropH);
 }
 
+export interface PipelineUpstreamOptions {
+  inpaintedLayer?: ImageData | null;
+  personMask?: Float32Array | null;
+}
+
+function fitInpaintedLayer(layer: ImageData, width: number, height: number): ImageData {
+  if (layer.width === width && layer.height === height) {
+    return cloneImageData(layer);
+  }
+  if (typeof document !== 'undefined') {
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = layer.width;
+    srcCanvas.height = layer.height;
+    const dstCanvas = document.createElement('canvas');
+    dstCanvas.width = width;
+    dstCanvas.height = height;
+    try {
+      const srcCtx = srcCanvas.getContext('2d');
+      const dstCtx = dstCanvas.getContext('2d');
+      if (srcCtx && dstCtx) {
+        srcCtx.putImageData(layer, 0, 0);
+        dstCtx.drawImage(srcCanvas, 0, 0, width, height);
+        return dstCtx.getImageData(0, 0, width, height);
+      }
+    } finally {
+      releaseCanvas(srcCanvas);
+      releaseCanvas(dstCanvas);
+    }
+  }
+  return cloneImageData(layer);
+}
+
 /**
- * Deterministic non-destructive edit pipeline:
- * Crop/Rotate -> Portrait Effects -> Adjustments -> Filter Preset Blend.
+ * Runs all spatial / semantic upstream stages before tonal adjustments & filters.
+ * Stack order: Crop/Rotate -> Object Removal -> Spot/Line Heal -> Liquify Warp
+ * -> Retouch Suite + Portrait Effects -> Hair Studio.
  */
-export function processImageDataPipeline(
+export function processUpstreamPipeline(
   source: ImageData,
-  editState: PhotoEditState
+  editState: PhotoEditState,
+  options?: PipelineUpstreamOptions
 ): ImageData {
   const identityCrop = isIdentityCrop(editState.crop);
   let working = applyCropToImageData(source, editState.crop);
 
-  if (hasActivePortraitEffects(editState.portrait)) {
-    const landmarks =
-      identityCrop && editState.landmarks
+  if (options?.inpaintedLayer) {
+    working = fitInpaintedLayer(options.inpaintedLayer, working.width, working.height);
+  }
+
+  if (hasActiveHealStrokes(editState.healStrokes)) {
+    working = applyHealStrokesToImageData(working, editState.healStrokes);
+  }
+
+  if (hasActiveWarp(editState.liquify)) {
+    working = applyWarpMeshToImageData(working, editState.liquify);
+  }
+
+  const needsRetouch = hasActiveRetouch(editState.retouch);
+  const needsPortrait = hasActivePortraitEffects(editState.portrait);
+  const needsHair = hasActiveHairStudio(editState.hair);
+
+  const landmarks =
+    needsRetouch || needsPortrait || needsHair
+      ? identityCrop && editState.landmarks
         ? editState.landmarks
-        : detectFaceLandmarksFromImageData(working);
+        : detectFaceLandmarksFromImageData(working)
+      : null;
+
+  if (needsRetouch) {
+    working = applyRetouchToImageData(working, editState.retouch, landmarks);
+  }
+
+  if (needsPortrait) {
     working = applyPortraitEffectsToImageData(working, editState.portrait, landmarks);
   }
 
-  working = applyAdjustmentsToImageData(working, editState.adjustments);
-  working = applyFilterToImageData(working, editState.filterId, editState.filterIntensity);
+  if (needsHair) {
+    working = applyHairStudioToImageData(
+      working,
+      editState.hair,
+      landmarks,
+      options?.personMask
+    );
+  }
 
   return working;
+}
+
+/**
+ * Deterministic non-destructive edit pipeline:
+ * Crop/Rotate -> Object Removal -> Spot/Line Heal -> Liquify Warp ->
+ * Retouch Suite + Portrait Effects -> Hair Studio -> Adjustments -> Filter Preset.
+ */
+export function processImageDataPipeline(
+  source: ImageData,
+  editState: PhotoEditState,
+  options?: PipelineUpstreamOptions
+): ImageData {
+  let working = processUpstreamPipeline(source, editState, options);
+  working = applyAdjustmentsToImageData(working, editState.adjustments);
+  working = applyFilterToImageData(working, editState.filterId, editState.filterIntensity);
+  return working;
+}
+
+export interface InteractivePipelineCache {
+  getUpstreamBuffer: (
+    source: ImageData,
+    editState: PhotoEditState,
+    options?: PipelineUpstreamOptions
+  ) => ImageData;
+  invalidate: () => void;
+}
+
+/**
+ * Caches intermediate upstream stage buffers on the interactive 1080px buffer
+ * so 60 FPS slider drags and interactive brush strokes skip redundant CPU loops.
+ */
+export function createInteractivePipelineCache(): InteractivePipelineCache {
+  let lastSource: ImageData | null = null;
+  let lastCrop: CropState | null = null;
+  let cachedCropped: ImageData | null = null;
+
+  let lastObjBase: ImageData | null = null;
+  let lastInpaintedLayer: ImageData | null = null;
+  let cachedAfterObject: ImageData | null = null;
+
+  let lastHealBase: ImageData | null = null;
+  let lastHealStrokes: PhotoEditState['healStrokes'] | null = null;
+  let cachedAfterHeal: ImageData | null = null;
+
+  let lastWarpBase: ImageData | null = null;
+  let lastLiquify: PhotoEditState['liquify'] | null = null;
+  let cachedAfterWarp: ImageData | null = null;
+
+  let lastFaceBase: ImageData | null = null;
+  let lastLandmarks: PhotoEditState['landmarks'] = null;
+  let lastRetouch: PhotoEditState['retouch'] | null = null;
+  let lastPortrait: PhotoEditState['portrait'] | null = null;
+  let cachedAfterFace: ImageData | null = null;
+
+  let lastHairBase: ImageData | null = null;
+  let lastHair: PhotoEditState['hair'] | null = null;
+  let lastHairLandmarks: PhotoEditState['landmarks'] = null;
+  let lastPersonMask: Float32Array | null = null;
+  let cachedAfterHair: ImageData | null = null;
+
+  return {
+    getUpstreamBuffer(
+      source: ImageData,
+      editState: PhotoEditState,
+      options?: PipelineUpstreamOptions
+    ): ImageData {
+      if (lastSource !== source || lastCrop !== editState.crop || !cachedCropped) {
+        cachedCropped = applyCropToImageData(source, editState.crop);
+        lastSource = source;
+        lastCrop = editState.crop;
+        cachedAfterObject = null;
+      }
+
+      const inpainted = options?.inpaintedLayer ?? null;
+      if (
+        cachedAfterObject === null ||
+        lastObjBase !== cachedCropped ||
+        lastInpaintedLayer !== inpainted
+      ) {
+        cachedAfterObject = inpainted
+          ? fitInpaintedLayer(inpainted, cachedCropped.width, cachedCropped.height)
+          : cachedCropped;
+        lastObjBase = cachedCropped;
+        lastInpaintedLayer = inpainted;
+        cachedAfterHeal = null;
+      }
+
+      if (
+        cachedAfterHeal === null ||
+        lastHealBase !== cachedAfterObject ||
+        lastHealStrokes !== editState.healStrokes
+      ) {
+        cachedAfterHeal = hasActiveHealStrokes(editState.healStrokes)
+          ? applyHealStrokesToImageData(cachedAfterObject, editState.healStrokes)
+          : cachedAfterObject;
+        lastHealBase = cachedAfterObject;
+        lastHealStrokes = editState.healStrokes;
+        cachedAfterWarp = null;
+      }
+
+      if (
+        cachedAfterWarp === null ||
+        lastWarpBase !== cachedAfterHeal ||
+        lastLiquify !== editState.liquify
+      ) {
+        cachedAfterWarp = hasActiveWarp(editState.liquify)
+          ? applyWarpMeshToImageData(cachedAfterHeal, editState.liquify)
+          : cachedAfterHeal;
+        lastWarpBase = cachedAfterHeal;
+        lastLiquify = editState.liquify;
+        cachedAfterFace = null;
+      }
+
+      const identityCrop = isIdentityCrop(editState.crop);
+      const needsRetouch = hasActiveRetouch(editState.retouch);
+      const needsPortrait = hasActivePortraitEffects(editState.portrait);
+      const needsHair = hasActiveHairStudio(editState.hair);
+
+      const getLandmarks = () =>
+        identityCrop && editState.landmarks
+          ? editState.landmarks
+          : detectFaceLandmarksFromImageData(cachedAfterWarp!);
+
+      if (
+        cachedAfterFace === null ||
+        lastFaceBase !== cachedAfterWarp ||
+        lastLandmarks !== editState.landmarks ||
+        lastRetouch !== editState.retouch ||
+        lastPortrait !== editState.portrait
+      ) {
+        let faceWorking = cachedAfterWarp;
+        if (needsRetouch || needsPortrait) {
+          const lm = getLandmarks();
+          if (needsRetouch) {
+            faceWorking = applyRetouchToImageData(faceWorking, editState.retouch, lm);
+          }
+          if (needsPortrait) {
+            faceWorking = applyPortraitEffectsToImageData(
+              faceWorking,
+              editState.portrait,
+              lm
+            );
+          }
+        }
+        cachedAfterFace = faceWorking;
+        lastFaceBase = cachedAfterWarp;
+        lastLandmarks = editState.landmarks;
+        lastRetouch = editState.retouch;
+        lastPortrait = editState.portrait;
+        cachedAfterHair = null;
+      }
+
+      const personMask = options?.personMask ?? null;
+      if (
+        cachedAfterHair === null ||
+        lastHairBase !== cachedAfterFace ||
+        lastHair !== editState.hair ||
+        lastHairLandmarks !== editState.landmarks ||
+        lastPersonMask !== personMask
+      ) {
+        cachedAfterHair = needsHair
+          ? applyHairStudioToImageData(
+              cachedAfterFace,
+              editState.hair,
+              getLandmarks(),
+              personMask
+            )
+          : cachedAfterFace;
+        lastHairBase = cachedAfterFace;
+        lastHair = editState.hair;
+        lastHairLandmarks = editState.landmarks;
+        lastPersonMask = personMask;
+      }
+
+      return cachedAfterHair;
+    },
+    invalidate(): void {
+      lastSource = null;
+      cachedCropped = null;
+      cachedAfterObject = null;
+      cachedAfterHeal = null;
+      cachedAfterWarp = null;
+      cachedAfterFace = null;
+      cachedAfterHair = null;
+    },
+  };
 }
 
 export function loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -277,7 +537,12 @@ export function renderEditPipelineToCanvas(
   source: HTMLImageElement | HTMLCanvasElement | ImageData,
   editState: PhotoEditState,
   targetCanvas?: HTMLCanvasElement,
-  options?: { maxDimension?: number; bypassEdits?: boolean }
+  options?: {
+    maxDimension?: number;
+    bypassEdits?: boolean;
+    inpaintedLayer?: ImageData | null;
+    personMask?: Float32Array | null;
+  }
 ): HTMLCanvasElement {
   const canvas = targetCanvas ?? document.createElement('canvas');
   const sourceData =
@@ -287,7 +552,10 @@ export function renderEditPipelineToCanvas(
 
   const outputData = options?.bypassEdits
     ? cloneImageData(sourceData)
-    : processImageDataPipeline(sourceData, editState);
+    : processImageDataPipeline(sourceData, editState, {
+        inpaintedLayer: options?.inpaintedLayer,
+        personMask: options?.personMask,
+      });
 
   canvas.width = outputData.width;
   canvas.height = outputData.height;

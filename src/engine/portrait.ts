@@ -1,4 +1,11 @@
-import type { FaceLandmarks, Point2D, PortraitEffectsState } from '../types/studio';
+import type {
+  FaceLandmarks,
+  Point2D,
+  PortraitEffectsState,
+  RetouchRefineStroke,
+  RetouchState,
+  RetouchToolKey,
+} from '../types/studio';
 import {
   clamp01,
   clampByte,
@@ -580,4 +587,683 @@ export function applyPortraitEffectsToImageData(
   );
 
   return createCompatibleImageData(working, width, height);
+}
+
+export interface RetouchToolMeta {
+  key: RetouchToolKey;
+  label: string;
+  group: string;
+}
+
+export const RETOUCH_TOOLS: RetouchToolMeta[] = [
+  { key: 'skinSmooth', label: 'Skin Smooth', group: 'Skin' },
+  { key: 'wrinkleSoften', label: 'Wrinkle Soften', group: 'Wrinkles' },
+  { key: 'underEyeLift', label: 'Under-Eye Lift', group: 'Wrinkles' },
+  { key: 'teethWhiten', label: 'Teeth Whiten', group: 'Brighten' },
+  { key: 'eyeBrighten', label: 'Eye Brighten', group: 'Brighten' },
+  { key: 'matteDeShine', label: 'Matte De-Shine', group: 'Finish' },
+  { key: 'softContour', label: 'Soft Contour', group: 'Finish' },
+];
+
+export function hasActiveRetouch(retouch: RetouchState): boolean {
+  return (
+    retouch.skinSmooth > 0 ||
+    retouch.wrinkleSoften > 0 ||
+    retouch.underEyeLift > 0 ||
+    retouch.teethWhiten > 0 ||
+    retouch.eyeBrighten > 0 ||
+    retouch.matteDeShine > 0 ||
+    retouch.softContour > 0
+  );
+}
+
+/**
+ * Resolves a brush size value that may be normalized (<= 1, fraction of min dimension)
+ * or specified in pixels (> 1).
+ */
+export function resolveBrushRadiusPx(
+  brushSize: number,
+  width: number,
+  height: number
+): number {
+  const minDim = Math.max(1, Math.min(width, height));
+  if (!Number.isFinite(brushSize) || brushSize <= 0) {
+    return Math.max(1.5, minDim * 0.03);
+  }
+  if (brushSize <= 1) {
+    return Math.max(1.5, brushSize * minDim);
+  }
+  return Math.max(1.5, Math.min(brushSize, Math.max(width, height) * 0.45));
+}
+
+function distToSegmentSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-6) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = clamp01(((px - ax) * abx + (py - ay) * aby) / lenSq);
+  const cx = ax + abx * t;
+  const cy = ay + aby * t;
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
+function rasterizeRefineStrokes(
+  width: number,
+  height: number,
+  strokes: RetouchRefineStroke[],
+  target: RetouchRefineStroke['target']
+): Float32Array | null {
+  const matching = strokes.filter((s) => s.target === target && s.points.length > 0);
+  if (matching.length === 0) return null;
+
+  const mask = new Float32Array(width * height);
+  for (const stroke of matching) {
+    const radius = resolveBrushRadiusPx(stroke.brushSize, width, height);
+    const pts = stroke.points.map((pt) => ({
+      x: clamp01(pt.x) * (width - 1),
+      y: clamp01(pt.y) * (height - 1),
+    }));
+
+    let minX = width - 1;
+    let maxX = 0;
+    let minY = height - 1;
+    let maxY = 0;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+
+    const x0 = Math.max(0, Math.floor(minX - radius - 1));
+    const x1 = Math.min(width - 1, Math.ceil(maxX + radius + 1));
+    const y0 = Math.max(0, Math.floor(minY - radius - 1));
+    const y1 = Math.min(height - 1, Math.ceil(maxY + radius + 1));
+
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        let minDistSq = Infinity;
+        if (pts.length === 1) {
+          const dx = x - pts[0].x;
+          const dy = y - pts[0].y;
+          minDistSq = dx * dx + dy * dy;
+        } else {
+          for (let i = 0; i < pts.length - 1; i++) {
+            const d2 = distToSegmentSq(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+            if (d2 < minDistSq) minDistSq = d2;
+          }
+        }
+        const dist = Math.sqrt(minDistSq);
+        if (dist <= radius) {
+          const w = 1 - smoothstep(radius * 0.35, radius, dist);
+          const idx = y * width + x;
+          if (w > mask[idx]) mask[idx] = w;
+        }
+      }
+    }
+  }
+  return mask;
+}
+
+function pointSegmentDistNorm(
+  nx: number,
+  ny: number,
+  a: Point2D,
+  b: Point2D,
+  thickness: number
+): number {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const lenSq = abx * abx + aby * aby;
+  const t = lenSq <= 1e-8 ? 0 : clamp01(((nx - a.x) * abx + (ny - a.y) * aby) / lenSq);
+  const cx = a.x + abx * t;
+  const cy = a.y + aby * t;
+  return Math.hypot(nx - cx, ny - cy) / Math.max(0.005, thickness);
+}
+
+/**
+ * Texture-preserving frequency-separation skin smoothing:
+ * smooths low-frequency tone blotches with an edge-aware bilateral filter while
+ * retaining high-frequency skin grain/pores rather than blurring flat.
+ */
+function applyFrequencySeparatedSkinSmooth(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  landmarks: FaceLandmarks,
+  skinProb: Float32Array,
+  skinSmooth: number
+): void {
+  const smoothAmt = clamp01(skinSmooth / 100);
+  if (smoothAmt <= 0) return;
+
+  const b = landmarks.bounds;
+  const faceCx = b.x + b.width * 0.5;
+  const faceCy = b.y + b.height * 0.5;
+  const faceRx = Math.max(0.12, b.width * 0.58);
+  const faceRy = Math.max(0.15, b.height * 0.62);
+
+  const freqRadius = Math.max(2, Math.min(5, Math.round(Math.min(width, height) * 0.032)));
+  const lowFreq = separableBoxBlur(buf, width, height, freqRadius);
+  const copy = new Uint8ClampedArray(buf);
+
+  const bilatRadius = Math.max(2, Math.min(4, Math.round(freqRadius * 0.85)));
+  const rangeSigma = 30 + smoothAmt * 38;
+  const invTwoSigma2 = 1 / (2 * rangeSigma * rangeSigma);
+  const textureRetention = 1 - smoothAmt * 0.38;
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width;
+      const dFace = Math.hypot((nx - faceCx) / faceRx, (ny - faceCy) / faceRy);
+      if (dFace > 1.25) continue;
+
+      const p = y * width + x;
+      const faceWeight = 1 - smoothstep(0.85, 1.25, dFace);
+      const featureProtect = buildFeatureProtectionWeight(nx, ny, landmarks);
+      const skinWeight = Math.max(skinProb[p], faceWeight * 0.32) * faceWeight * featureProtect;
+      if (skinWeight <= 0.04) continue;
+
+      const idx = p * 4;
+      const lr = lowFreq[idx];
+      const lg = lowFreq[idx + 1];
+      const lb = lowFreq[idx + 2];
+
+      let wSum = 0;
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+
+      for (let ky = -bilatRadius; ky <= bilatRadius; ky++) {
+        const sy = y + ky;
+        if (sy < 0 || sy >= height) continue;
+        for (let kx = -bilatRadius; kx <= bilatRadius; kx++) {
+          const sx = x + kx;
+          if (sx < 0 || sx >= width) continue;
+          const sIdx = (sy * width + sx) * 4;
+          const dr = lowFreq[sIdx] - lr;
+          const dg = lowFreq[sIdx + 1] - lg;
+          const db = lowFreq[sIdx + 2] - lb;
+          const colorDist2 = dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114;
+          const w = Math.exp(-colorDist2 * invTwoSigma2);
+          wSum += w;
+          accR += lowFreq[sIdx] * w;
+          accG += lowFreq[sIdx + 1] * w;
+          accB += lowFreq[sIdx + 2] * w;
+        }
+      }
+
+      if (wSum <= 0) continue;
+
+      const smoothLowR = accR / wSum;
+      const smoothLowG = accG / wSum;
+      const smoothLowB = accB / wSum;
+
+      const highR = copy[idx] - lr;
+      const highG = copy[idx + 1] - lg;
+      const highB = copy[idx + 2] - lb;
+
+      const reconR = smoothLowR + highR * textureRetention;
+      const reconG = smoothLowG + highG * textureRetention;
+      const reconB = smoothLowB + highB * textureRetention;
+
+      const blend = smoothAmt * 0.92 * skinWeight;
+      buf[idx] = clampByte(copy[idx] + (reconR - copy[idx]) * blend);
+      buf[idx + 1] = clampByte(copy[idx + 1] + (reconG - copy[idx + 1]) * blend);
+      buf[idx + 2] = clampByte(copy[idx + 2] + (reconB - copy[idx + 2]) * blend);
+    }
+  }
+}
+
+function applyWrinkleAndUnderEye(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  landmarks: FaceLandmarks,
+  skinProb: Float32Array,
+  wrinkleSoften: number,
+  underEyeLift: number,
+  refineMask: Float32Array | null
+): void {
+  const wrinkleAmt = clamp01(wrinkleSoften / 100);
+  const underEyeAmt = clamp01(underEyeLift / 100);
+  if (wrinkleAmt <= 0 && underEyeAmt <= 0) return;
+
+  const b = landmarks.bounds;
+  const cx = b.x + b.width * 0.5;
+  const eyeRx = Math.max(0.032, b.width * 0.13);
+  const eyeRy = Math.max(0.02, b.height * 0.068);
+  const underEyeOffsetY = b.height * 0.075;
+
+  const noseWingL: Point2D = {
+    x: landmarks.nose.x - b.width * 0.085,
+    y: landmarks.nose.y + b.height * 0.02,
+  };
+  const noseWingR: Point2D = {
+    x: landmarks.nose.x + b.width * 0.085,
+    y: landmarks.nose.y + b.height * 0.02,
+  };
+  const mouthOuterL: Point2D = {
+    x: landmarks.leftMouthCorner.x - b.width * 0.035,
+    y: landmarks.leftMouthCorner.y + b.height * 0.035,
+  };
+  const mouthOuterR: Point2D = {
+    x: landmarks.rightMouthCorner.x + b.width * 0.035,
+    y: landmarks.rightMouthCorner.y + b.height * 0.035,
+  };
+  const nasoThickness = Math.max(0.022, b.width * 0.068);
+
+  const foreheadCy = b.y + b.height * 0.21;
+  const foreheadRx = Math.max(0.08, b.width * 0.34);
+  const foreheadRy = Math.max(0.03, b.height * 0.1);
+
+  const blurRadius = Math.max(2, Math.min(4, Math.round(Math.min(width, height) * 0.025)));
+  const softRef = wrinkleAmt > 0 ? separableBoxBlur(buf, width, height, blurRadius) : null;
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width;
+      const p = y * width + x;
+
+      const dUnderL = Math.hypot(
+        (nx - landmarks.leftEye.x) / (eyeRx * 1.15),
+        (ny - (landmarks.leftEye.y + underEyeOffsetY)) / (eyeRy * 0.85)
+      );
+      const dUnderR = Math.hypot(
+        (nx - landmarks.rightEye.x) / (eyeRx * 1.15),
+        (ny - (landmarks.rightEye.y + underEyeOffsetY)) / (eyeRy * 0.85)
+      );
+      const underEyeWeight = Math.max(
+        1 - smoothstep(0.25, 1.05, dUnderL),
+        1 - smoothstep(0.25, 1.05, dUnderR)
+      );
+
+      const dNasoL = pointSegmentDistNorm(nx, ny, noseWingL, mouthOuterL, nasoThickness);
+      const dNasoR = pointSegmentDistNorm(nx, ny, noseWingR, mouthOuterR, nasoThickness);
+      const dForehead = Math.hypot((nx - cx) / foreheadRx, (ny - foreheadCy) / foreheadRy);
+      const dCrowL = Math.hypot(
+        (nx - (landmarks.leftEye.x - eyeRx * 1.15)) / (eyeRx * 0.68),
+        (ny - landmarks.leftEye.y) / (eyeRy * 0.9)
+      );
+      const dCrowR = Math.hypot(
+        (nx - (landmarks.rightEye.x + eyeRx * 1.15)) / (eyeRx * 0.68),
+        (ny - landmarks.rightEye.y) / (eyeRy * 0.9)
+      );
+
+      const autoWrinkleZone = Math.max(
+        underEyeWeight,
+        1 - smoothstep(0.2, 1.0, dNasoL),
+        1 - smoothstep(0.2, 1.0, dNasoR),
+        1 - smoothstep(0.2, 1.0, dForehead),
+        1 - smoothstep(0.2, 1.0, dCrowL),
+        1 - smoothstep(0.2, 1.0, dCrowR)
+      );
+
+      const protect = buildFeatureProtectionWeight(nx, ny, landmarks);
+      const manualW = refineMask ? refineMask[p] : 0;
+      const skinGate = Math.max(skinProb[p], 0.35);
+
+      const wrinkleW = Math.max(autoWrinkleZone * skinGate * protect, manualW);
+      const liftW = Math.max(underEyeWeight * protect, manualW * 0.75);
+      if (wrinkleW <= 0.02 && liftW <= 0.02) continue;
+
+      const idx = p * 4;
+      let r = buf[idx];
+      let g = buf[idx + 1];
+      let bv = buf[idx + 2];
+
+      if (wrinkleAmt > 0 && softRef && wrinkleW > 0.02) {
+        const refR = softRef[idx];
+        const refG = softRef[idx + 1];
+        const refB = softRef[idx + 2];
+        const lumDiff =
+          0.299 * (refR - r) + 0.587 * (refG - g) + 0.114 * (refB - bv);
+        const creaseBias = lumDiff > 0 ? 0.85 : 0.42;
+        const k = clamp01(wrinkleAmt * wrinkleW * creaseBias);
+        r = r + (refR - r) * k;
+        g = g + (refG - g) * k;
+        bv = bv + (refB - bv) * k;
+      }
+
+      if (underEyeAmt > 0 && liftW > 0.02) {
+        const lum = (0.299 * r + 0.587 * g + 0.114 * bv) / 255;
+        const shadowWeight = 1 - smoothstep(0.32, 0.88, lum);
+        const lift = (14 + 24 * shadowWeight) * underEyeAmt * liftW;
+        r += lift;
+        g += lift * 0.94;
+        bv += lift * 0.78;
+      }
+
+      buf[idx] = clampByte(r);
+      buf[idx + 1] = clampByte(g);
+      buf[idx + 2] = clampByte(bv);
+    }
+  }
+}
+
+function applyTeethAndEyeBrightening(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  landmarks: FaceLandmarks,
+  teethWhiten: number,
+  eyeBrighten: number,
+  teethRefineMask: Float32Array | null,
+  eyesRefineMask: Float32Array | null
+): void {
+  const teethAmt = clamp01(teethWhiten / 100);
+  const eyeAmt = clamp01(eyeBrighten / 100);
+  if (teethAmt <= 0 && eyeAmt <= 0) return;
+
+  const b = landmarks.bounds;
+  const mouthRx = Math.max(0.035, b.width * 0.17);
+  const mouthRy = Math.max(0.018, b.height * 0.072);
+  const eyeRx = Math.max(0.03, b.width * 0.115);
+  const eyeRy = Math.max(0.018, b.height * 0.068);
+
+  const copy = eyeAmt > 0 ? new Uint8ClampedArray(buf) : null;
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width;
+      const p = y * width + x;
+      const idx = p * 4;
+      let r = buf[idx];
+      let g = buf[idx + 1];
+      let bv = buf[idx + 2];
+
+      if (teethAmt > 0) {
+        const dMouth = Math.hypot(
+          (nx - landmarks.mouth.x) / mouthRx,
+          (ny - landmarks.mouth.y) / mouthRy
+        );
+        const autoMouthW = 1 - smoothstep(0.15, 1.0, dMouth);
+        const manualTeethW = teethRefineMask ? teethRefineMask[p] : 0;
+        const zoneW = Math.max(autoMouthW, manualTeethW);
+
+        if (zoneW > 0.02) {
+          const lum = 0.299 * r + 0.587 * g + 0.114 * bv;
+          const redExcess = r - Math.max(g, bv);
+          const lipGuard = 1 - smoothstep(manualTeethW > 0.2 ? 36 : 24, 58, redExcess);
+          const brightGuard = smoothstep(42, 105, lum);
+          const w = zoneW * teethAmt * lipGuard * brightGuard;
+          if (w > 0.01) {
+            const yellowness = Math.max(0, (r + g) * 0.5 - bv);
+            bv += yellowness * 0.72 * w + 18 * w;
+            g += 13 * w;
+            r += 9 * w;
+          }
+        }
+      }
+
+      if (eyeAmt > 0 && copy) {
+        const dLeft = Math.hypot(
+          (nx - landmarks.leftEye.x) / eyeRx,
+          (ny - landmarks.leftEye.y) / eyeRy
+        );
+        const dRight = Math.hypot(
+          (nx - landmarks.rightEye.x) / eyeRx,
+          (ny - landmarks.rightEye.y) / eyeRy
+        );
+        const autoEyeW = Math.max(
+          1 - smoothstep(0.15, 1.0, dLeft),
+          1 - smoothstep(0.15, 1.0, dRight)
+        );
+        const manualEyeW = eyesRefineMask ? eyesRefineMask[p] : 0;
+        const zoneW = Math.max(autoEyeW, manualEyeW);
+
+        if (zoneW > 0.02) {
+          const w = zoneW * eyeAmt;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * bv;
+          const scleraBias = smoothstep(65, 145, lum);
+          const lift = (12 + 16 * scleraBias) * w;
+          const contrast = 1 + 0.16 * w;
+
+          let nr = (r - 127.5) * contrast + 127.5 + lift * 0.92;
+          let ng = (g - 127.5) * contrast + 127.5 + lift;
+          let nb = (bv - 127.5) * contrast + 127.5 + lift * 1.08;
+
+          if (x > 0 && x < width - 1 && y > 0 && y < height - 1) {
+            const top = ((y - 1) * width + x) * 4;
+            const bot = ((y + 1) * width + x) * 4;
+            const left = idx - 4;
+            const right = idx + 4;
+            const clarity = 0.28 * w;
+            const avgR = (copy[top] + copy[bot] + copy[left] + copy[right]) * 0.25;
+            const avgG = (copy[top + 1] + copy[bot + 1] + copy[left + 1] + copy[right + 1]) * 0.25;
+            const avgB = (copy[top + 2] + copy[bot + 2] + copy[left + 2] + copy[right + 2]) * 0.25;
+            nr += (copy[idx] - avgR) * clarity;
+            ng += (copy[idx + 1] - avgG) * clarity;
+            nb += (copy[idx + 2] - avgB) * clarity;
+          }
+
+          r = nr;
+          g = ng;
+          bv = nb;
+        }
+      }
+
+      buf[idx] = clampByte(r);
+      buf[idx + 1] = clampByte(g);
+      buf[idx + 2] = clampByte(bv);
+    }
+  }
+}
+
+function applyMatteAndSoftContour(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  landmarks: FaceLandmarks,
+  skinProb: Float32Array,
+  matteDeShine: number,
+  softContour: number
+): void {
+  const matteAmt = clamp01(matteDeShine / 100);
+  const contourAmt = clamp01(softContour / 100);
+  if (matteAmt <= 0 && contourAmt <= 0) return;
+
+  const b = landmarks.bounds;
+  const cx = b.x + b.width * 0.5;
+  const foreheadY = b.y + b.height * 0.25;
+  const faceRx = Math.max(0.12, b.width * 0.56);
+  const faceRy = Math.max(0.15, b.height * 0.6);
+
+  const diffuseRef = matteAmt > 0 ? separableBoxBlur(buf, width, height, 2) : null;
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width;
+      const dFace = Math.hypot((nx - cx) / faceRx, (ny - (b.y + b.height * 0.5)) / faceRy);
+      if (dFace > 1.2) continue;
+
+      const p = y * width + x;
+      const faceW = 1 - smoothstep(0.85, 1.2, dFace);
+      const skinW = Math.max(skinProb[p], faceW * 0.3) * faceW;
+      if (skinW <= 0.03) continue;
+
+      const idx = p * 4;
+      let r = buf[idx];
+      let g = buf[idx + 1];
+      let bv = buf[idx + 2];
+
+      if (matteAmt > 0 && diffuseRef) {
+        const dForehead = Math.hypot((nx - cx) / (b.width * 0.34), (ny - foreheadY) / (b.height * 0.14));
+        const dNose = Math.hypot((nx - landmarks.nose.x) / (b.width * 0.14), (ny - landmarks.nose.y) / (b.height * 0.2));
+        const dCheekL = Math.hypot((nx - landmarks.leftCheek.x) / (b.width * 0.2), (ny - landmarks.leftCheek.y) / (b.height * 0.16));
+        const dCheekR = Math.hypot((nx - landmarks.rightCheek.x) / (b.width * 0.2), (ny - landmarks.rightCheek.y) / (b.height * 0.16));
+        const tZoneW = Math.max(
+          1 - smoothstep(0.2, 1.0, dForehead),
+          1 - smoothstep(0.2, 1.0, dNose),
+          (1 - smoothstep(0.2, 1.0, dCheekL)) * 0.8,
+          (1 - smoothstep(0.2, 1.0, dCheekR)) * 0.8,
+          faceW * 0.45
+        );
+
+        const lum = 0.299 * r + 0.587 * g + 0.114 * bv;
+        const specW = smoothstep(150, 224, lum) * tZoneW * skinW * matteAmt;
+        if (specW > 0.01) {
+          const ceiling = 152;
+          const compress = 1 - 0.52 * specW;
+          const cr = r > ceiling ? ceiling + (r - ceiling) * compress : r;
+          const cg = g > ceiling ? ceiling + (g - ceiling) * compress : g;
+          const cb = bv > ceiling ? ceiling + (bv - ceiling) * compress : bv;
+          const diffBlend = 0.32 * specW;
+          r = cr + (diffuseRef[idx] * (1 - 0.08 * specW) - cr) * diffBlend;
+          g = cg + (diffuseRef[idx + 1] * (1 - 0.08 * specW) - cg) * diffBlend;
+          bv = cb + (diffuseRef[idx + 2] * (1 - 0.08 * specW) - cb) * diffBlend;
+        }
+      }
+
+      if (contourAmt > 0) {
+        const protect = buildFeatureProtectionWeight(nx, ny, landmarks);
+        const dJawL = Math.hypot(
+          (nx - (cx - b.width * 0.4)) / (b.width * 0.14),
+          (ny - (b.y + b.height * 0.62)) / (b.height * 0.25)
+        );
+        const dJawR = Math.hypot(
+          (nx - (cx + b.width * 0.4)) / (b.width * 0.14),
+          (ny - (b.y + b.height * 0.62)) / (b.height * 0.25)
+        );
+        const dNoseSideL = Math.hypot(
+          (nx - (landmarks.nose.x - b.width * 0.065)) / (b.width * 0.045),
+          (ny - (b.y + b.height * 0.48)) / (b.height * 0.13)
+        );
+        const dNoseSideR = Math.hypot(
+          (nx - (landmarks.nose.x + b.width * 0.065)) / (b.width * 0.045),
+          (ny - (b.y + b.height * 0.48)) / (b.height * 0.13)
+        );
+        const shadeW =
+          Math.max(
+            1 - smoothstep(0.15, 1.0, dJawL),
+            1 - smoothstep(0.15, 1.0, dJawR),
+            (1 - smoothstep(0.15, 1.0, dNoseSideL)) * 0.7,
+            (1 - smoothstep(0.15, 1.0, dNoseSideR)) * 0.7
+          ) *
+          skinW *
+          protect *
+          contourAmt;
+
+        const dNoseBridge = Math.hypot(
+          (nx - landmarks.nose.x) / (b.width * 0.048),
+          (ny - (b.y + b.height * 0.48)) / (b.height * 0.14)
+        );
+        const dForeheadHi = Math.hypot(
+          (nx - cx) / (b.width * 0.18),
+          (ny - foreheadY) / (b.height * 0.09)
+        );
+        const hiW =
+          Math.max(
+            1 - smoothstep(0.15, 1.0, dNoseBridge),
+            (1 - smoothstep(0.15, 1.0, dForeheadHi)) * 0.8
+          ) *
+          skinW *
+          protect *
+          contourAmt;
+
+        const mul = 1 - shadeW * 0.14 + hiW * 0.09;
+        r *= mul;
+        g *= mul;
+        bv *= mul;
+      }
+
+      buf[idx] = clampByte(r);
+      buf[idx + 1] = clampByte(g);
+      buf[idx + 2] = clampByte(bv);
+    }
+  }
+}
+
+export function applyRetouchToImageData(
+  source: ImageData,
+  retouch: RetouchState,
+  landmarks?: FaceLandmarks | null
+): ImageData {
+  if (!hasActiveRetouch(retouch) || source.width <= 0 || source.height <= 0) {
+    return cloneImageData(source);
+  }
+
+  const { width, height } = source;
+  const buf = new Uint8ClampedArray(source.data);
+  const resolvedLandmarks = landmarks ?? detectFaceLandmarksFromImageData(source);
+  const skinProb = computeSkinMask(source);
+
+  const wrinkleRefine = rasterizeRefineStrokes(
+    width,
+    height,
+    retouch.refineStrokes,
+    'wrinkles'
+  );
+  const teethRefine = rasterizeRefineStrokes(
+    width,
+    height,
+    retouch.refineStrokes,
+    'teeth'
+  );
+  const eyesRefine = rasterizeRefineStrokes(
+    width,
+    height,
+    retouch.refineStrokes,
+    'eyes'
+  );
+
+  applyFrequencySeparatedSkinSmooth(
+    buf,
+    width,
+    height,
+    resolvedLandmarks,
+    skinProb,
+    retouch.skinSmooth
+  );
+
+  applyWrinkleAndUnderEye(
+    buf,
+    width,
+    height,
+    resolvedLandmarks,
+    skinProb,
+    retouch.wrinkleSoften,
+    retouch.underEyeLift,
+    wrinkleRefine
+  );
+
+  applyTeethAndEyeBrightening(
+    buf,
+    width,
+    height,
+    resolvedLandmarks,
+    retouch.teethWhiten,
+    retouch.eyeBrighten,
+    teethRefine,
+    eyesRefine
+  );
+
+  applyMatteAndSoftContour(
+    buf,
+    width,
+    height,
+    resolvedLandmarks,
+    skinProb,
+    retouch.matteDeShine,
+    retouch.softContour
+  );
+
+  return createCompatibleImageData(buf, width, height);
 }

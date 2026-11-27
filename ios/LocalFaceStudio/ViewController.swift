@@ -115,6 +115,9 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKScriptMess
         webView.scrollView.backgroundColor = UIColor(red: 11 / 255, green: 11 / 255, blue: 15 / 255, alpha: 1)
         webView.scrollView.bounces = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         view.addSubview(webView)
 
         if let appURL = URL(string: "app://localhost/index.html") {
@@ -323,9 +326,31 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKScriptMess
                 return
             }
 
+            let personMaskDataUrl: String?
+            if let segPixelBuffer = segRequest.results?.first?.pixelBuffer {
+                personMaskDataUrl = self.maskPixelBufferToDataUrl(segPixelBuffer)
+            } else {
+                personMaskDataUrl = nil
+            }
+
             guard let face = landmarksRequest.results?.first else {
-                DispatchQueue.main.async {
-                    self.resolveNative(requestId: requestId, payload: nil)
+                if let maskDataUrl = personMaskDataUrl {
+                    let fallbackPayload: [String: Any] = [
+                        "boundingBox": [
+                            "x": 0.29,
+                            "y": 0.21,
+                            "width": 0.42,
+                            "height": 0.48
+                        ],
+                        "personMaskDataUrl": maskDataUrl
+                    ]
+                    DispatchQueue.main.async {
+                        self.resolveNative(requestId: requestId, payload: fallbackPayload)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.resolveNative(requestId: requestId, payload: nil)
+                    }
                 }
                 return
             }
@@ -385,8 +410,7 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKScriptMess
                 }
             }
 
-            if let segPixelBuffer = segRequest.results?.first?.pixelBuffer,
-               let maskDataUrl = self.maskPixelBufferToDataUrl(segPixelBuffer) {
+            if let maskDataUrl = personMaskDataUrl {
                 payload["personMaskDataUrl"] = maskDataUrl
             }
 

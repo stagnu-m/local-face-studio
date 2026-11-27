@@ -867,19 +867,27 @@ button:disabled {
 }
 
 .category-tabs {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-studio);
 }
 
+.category-tabs::-webkit-scrollbar {
+  display: none;
+}
+
 .category-tab {
-  padding: 11px 6px;
+  flex: 1 0 auto;
+  min-width: 64px;
+  padding: 11px 10px;
   font-size: 12px;
   font-weight: 650;
   color: var(--text-muted);
   text-align: center;
+  white-space: nowrap;
   border-top: 2px solid transparent;
 }
 
@@ -887,4 +895,202 @@ button:disabled {
   color: var(--accent);
   border-top-color: var(--accent);
   background: rgba(255, 107, 74, 0.06);
+}
+
+/* Smooth 60 FPS Slider */
+.smooth-slider-hitarea {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.slider-flex-grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.smooth-slider-hitarea.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.smooth-slider-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+
+.smooth-slider-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.smooth-slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 2.5px solid var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%);
+  transition: transform 0.08s ease;
+}
+
+.smooth-slider-hitarea:active .smooth-slider-thumb {
+  transform: translate(-50%, -50%) scale(1.14);
+}
+
+.smooth-slider-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Zoomable Editor Viewport */
+.zoomable-viewport-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoomable-canvas-frame {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  border-radius: 12px;
+}
+
+.zoomable-canvas-frame.is-tool-active {
+  cursor: crosshair;
+}
+
+.zoomable-transform-layer {
+  transform-origin: center center;
+  will-change: transform;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zoomable-image-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zoomable-image-box .editor-canvas,
+.zoomable-image-box .editor-canvas-fallback {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  display: block;
+}
+
+.zoomable-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.zoomable-canvas-overlay > * {
+  pointer-events: auto;
+}
+
+.mask-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.brush-cursor-ring {
+  position: absolute;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 15;
+}
+
+.zoom-controls-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: rgba(19, 23, 32, 0.9);
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.zoom-ctrl-btn {
+  width: 26px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.zoom-level-pill {
+  min-width: 68px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.zoom-fit-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: rgba(255, 107, 74, 0.18);
+  border: 1px solid rgba(255, 107, 74, 0.4);
+}
+
+.zoom-fit-btn.is-fit {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: transparent;
+  color: var(--text-secondary);
 }
